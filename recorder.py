@@ -81,9 +81,9 @@ def _expiry(text: str) -> str | None:
 
 
 def pick_instruments(rows, today: str) -> list[list]:
-    """From scrip-master rows choose [[name, segment, security_id, expiry], ...]."""
+    """From scrip-master rows choose [[name, segment, security_id, expiry, lot_size], ...]."""
     eq_ids: dict[str, str] = {}
-    best: dict[str, tuple[str, str]] = {}  # underlying -> (expiry, security id)
+    best: dict[str, tuple[str, str, int]] = {}  # underlying -> (expiry, security id, lot size)
     want_fut = None if FUTURES == "ALL" else {s.strip() for s in FUTURES.split(",") if s.strip()}
     for row in rows:
         if row.get("SEM_EXM_EXCH_ID") != "NSE":
@@ -103,16 +103,20 @@ def pick_instruments(rows, today: str) -> list[list]:
             if want_fut is not None and und not in want_fut:
                 continue
             if und not in best or exp < best[und][0]:
-                best[und] = (exp, sid)
+                try:
+                    lot = int(float(row.get("SEM_LOT_UNITS") or 0))
+                except ValueError:
+                    lot = 0
+                best[und] = (exp, sid, lot)
     out = []
     for s in SYMBOLS:
         sid = eq_ids.get(s) or FALLBACK_EQ.get(s)
         if sid:
-            out.append([s, "NSE_EQ", sid, ""])
+            out.append([s, "NSE_EQ", sid, "", 1])
         else:
             log.error("No NSE stock found called %s - skipping it", s)
-    for und, (exp, sid) in sorted(best.items()):
-        out.append([f"{und}-FUT", "NSE_FNO", sid, exp])
+    for und, (exp, sid, lot) in sorted(best.items()):
+        out.append([f"{und}-FUT", "NSE_FNO", sid, exp, lot])
     return out
 
 
@@ -122,7 +126,9 @@ def resolve_instruments() -> list[list]:
     ref.mkdir(parents=True, exist_ok=True)
     cache = ref / f"instruments_{today}.json"
     if cache.exists():
-        return json.loads(cache.read_text())
+        lst = json.loads(cache.read_text())
+        if all(len(i) >= 5 for i in lst):  # older cache files had no lot size
+            return lst
     try:
         with urllib.request.urlopen(SCRIP_URL, timeout=120) as r:
             text = r.read().decode("utf-8", "replace")
@@ -139,7 +145,7 @@ def resolve_instruments() -> list[list]:
         lst = [i for i in json.loads(old.read_text()) if not i[3] or i[3] >= today]
         log.warning("Using saved instrument list %s", old.name)
         return lst
-    return [[s, "NSE_EQ", FALLBACK_EQ[s], ""] for s in SYMBOLS if s in FALLBACK_EQ]
+    return [[s, "NSE_EQ", FALLBACK_EQ[s], "", 1] for s in SYMBOLS if s in FALLBACK_EQ]
 
 
 # ------------------------------------------------------------------ housekeeping
@@ -263,7 +269,7 @@ def subscribe_messages(instruments: list[list]) -> list[dict]:
     for k in range(0, len(instruments), 100):  # Dhan: max 100 instruments per message
         batch = instruments[k:k + 100]
         msgs.append({"RequestCode": 21, "InstrumentCount": len(batch),
-                     "InstrumentList": [{"ExchangeSegment": seg, "SecurityId": sid} for _, seg, sid, _ in batch]})
+                     "InstrumentList": [{"ExchangeSegment": i[1], "SecurityId": i[2]} for i in batch]})
     return msgs
 
 
@@ -279,9 +285,9 @@ async def record():
         return 1
     n_fut = sum(1 for i in instruments if i[1] == "NSE_FNO")
     log.info("Recording %d stocks and %d futures until %s IST", len(instruments) - n_fut, n_fut, STOP)
-    for name, seg, sid, exp in instruments[:8]:
-        log.info("  e.g. %s %s %s %s", name, seg, sid, exp)
-    writer = Writer({(SEG_CODE[seg], sid): name for name, seg, sid, _ in instruments})
+    for i in instruments[:8]:
+        log.info("  e.g. %s", i)
+    writer = Writer({(SEG_CODE[i[1]], i[2]): i[0] for i in instruments})
     loop, me = asyncio.get_running_loop(), asyncio.current_task()
     for sig in (signal.SIGTERM, signal.SIGINT):  # systemd stop -> save everything, then exit
         loop.add_signal_handler(sig, me.cancel)
