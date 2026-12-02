@@ -117,6 +117,31 @@ OnCalendar=Mon..Fri 09:05 Asia/Kolkata
 [Install]
 WantedBy=timers.target
 EOF
+cat > /etc/systemd/system/orderflow-signals.service <<EOF
+[Unit]
+Description=Order-flow: Telegram paper signals
+After=network-online.target
+[Service]
+Type=simple
+User=$U
+WorkingDirectory=$APP
+EnvironmentFile=$ENVF
+ExecStart=$APP/.venv/bin/python signals.py
+Restart=on-failure
+RestartSec=60
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=40%
+MemoryMax=500M
+EOF
+cat > /etc/systemd/system/orderflow-signals.timer <<'EOF'
+[Unit]
+Description=Order-flow: start signals on weekdays at 09:10 IST
+[Timer]
+OnCalendar=Mon..Fri 09:10 Asia/Kolkata
+[Install]
+WantedBy=timers.target
+EOF
 cat > /etc/systemd/system/orderflow-viewer.service <<EOF
 [Unit]
 Description=Order-flow: chart viewer
@@ -137,7 +162,7 @@ MemoryMax=500M
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable --now orderflow-token-copy.timer orderflow-recorder.timer >/dev/null
+systemctl enable --now orderflow-token-copy.timer orderflow-recorder.timer orderflow-signals.timer >/dev/null
 systemctl enable orderflow-viewer.service >/dev/null
 systemctl restart orderflow-viewer.service
 /usr/local/bin/orderflow-copy-token || true
@@ -146,6 +171,7 @@ systemctl restart orderflow-viewer.service
 NOW=$(TZ=Asia/Kolkata date +%H%M); DOW=$(TZ=Asia/Kolkata date +%u)
 if [ "$DOW" -le 5 ] && [ "$NOW" -ge 0905 ] && [ "$NOW" -lt 1530 ]; then
   systemctl restart orderflow-recorder.service
+  systemctl restart orderflow-signals.service
 fi
 
 say "7/7 Opening port $PORT for the charts"
@@ -162,5 +188,6 @@ echo "Open on laptop or iPhone:  http://$IP:$PORT"
 echo "Username: flow"
 echo "Password: $PW"
 echo
-systemctl --no-pager --plain list-timers 'orderflow-*' | head -5
+systemctl --no-pager --plain list-timers 'orderflow-*' | head -6
+grep -q '^TG_TOKEN=' $ENVF && echo 'Telegram: connected' || echo 'Telegram: NOT connected yet - run the setup step'
 systemctl is-active orderflow-viewer.service

@@ -54,6 +54,7 @@ def _secs(hms: str) -> int:
 
 OPEN_S = _secs(SESSION_START)
 CLOSE_S = _secs(SESSION_END)
+LUMP_FROM = _secs("15:00:00")
 
 # ---------------------------------------------------------------- data loading
 _cache: dict[str, tuple[float, int, list]] = {}
@@ -95,6 +96,7 @@ def classify(rows):
     side = 1
     recent: list[int] = []
     skipped = 0
+    session_vol = 0
     for secs, price, cum, bid, ask in rows:
         if prev_cum is None or cum < prev_cum:  # first row or counter reset
             prev_cum, prev_price = cum, price
@@ -108,11 +110,12 @@ def classify(rows):
             continue
         # Ignore lumps of volume that are not normal trading (e.g. the exchange adding
         # closing-session / block volume in one update): far bigger than recent updates.
-        if len(recent) >= 50:
+        if len(recent) >= 50 and secs >= LUMP_FROM:  # end-of-day lumps only
             med = sorted(recent)[len(recent) // 2]
-            if dv > max(50 * med, 1000) and dv > 20 * max(recent):
+            if dv > max(100 * med, 1000) and dv > 0.08 * session_vol:
                 skipped += dv
                 continue
+        session_vol += dv
         recent.append(dv)
         if len(recent) > 300:
             recent.pop(0)

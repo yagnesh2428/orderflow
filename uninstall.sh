@@ -3,7 +3,7 @@
 # Data in /home/flow is kept unless you add --delete-data.
 set -eu
 [ "$(id -u)" = 0 ] || { echo "Please run as root"; exit 1; }
-for u in orderflow-viewer.service orderflow-recorder.timer orderflow-recorder.service orderflow-token-copy.timer orderflow-token-copy.service; do
+for u in orderflow-signals.timer orderflow-signals.service orderflow-viewer.service orderflow-recorder.timer orderflow-recorder.service orderflow-token-copy.timer orderflow-token-copy.service; do
   systemctl disable --now "$u" 2>/dev/null || true
   rm -f "/etc/systemd/system/$u"
 done
