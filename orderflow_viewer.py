@@ -91,6 +91,8 @@ def classify(rows):
     prev_cum = None
     prev_price = None
     side = 1
+    recent: list[int] = []
+    skipped = 0
     for secs, price, cum, bid, ask in rows:
         if prev_cum is None or cum < prev_cum:  # first row or counter reset
             prev_cum, prev_price = cum, price
@@ -102,6 +104,16 @@ def classify(rows):
             continue
         if dv <= 0 or price <= 0:
             continue
+        # Ignore lumps of volume that are not normal trading (e.g. the exchange adding
+        # closing-session / block volume in one update): far bigger than recent updates.
+        if len(recent) >= 50:
+            med = sorted(recent)[len(recent) // 2]
+            if dv > max(50 * med, 1000) and dv > 20 * max(recent):
+                skipped += dv
+                continue
+        recent.append(dv)
+        if len(recent) > 300:
+            recent.pop(0)
         s = 0
         if 0 < bid < ask:  # usable quote
             if price >= ask:
