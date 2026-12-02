@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import gzip
 import hmac
 import json
 import math
@@ -36,7 +37,7 @@ from urllib.parse import parse_qs, urlparse
 TICKS_DIR = Path(os.environ.get("OF_TICKS_DIR", "/home/desk/equity-data/ticks"))
 HOST = os.environ.get("OF_HOST", "0.0.0.0")
 PORT = int(os.environ.get("OF_PORT", "8080"))
-USER = os.environ.get("OF_USER", "desk")
+USER = os.environ.get("OF_USER", "flow")
 PASSWORD = os.environ.get("OF_PASSWORD", "")
 SESSION_START = os.environ.get("OF_SESSION_START", "09:15:00")
 SESSION_END = os.environ.get("OF_SESSION_END", "15:30:00")
@@ -66,7 +67,8 @@ def load_ticks(path: Path) -> list[tuple[int, float, int, float, float]]:
     if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
         return hit[2]
     rows = []
-    with path.open(newline="") as f:
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", newline="") as f:
         reader = csv.reader(f)
         header = next(reader, None) or []
         ix = {h.strip(): i for i, h in enumerate(header)}
@@ -141,9 +143,16 @@ def hhmm(secs: int) -> str:
     return f"{secs // 3600:02d}:{secs % 3600 // 60:02d}"
 
 
+def day_file(sym: str, date: str) -> Path | None:
+    for p in (TICKS_DIR / sym / f"{sym}_{date}.csv", TICKS_DIR / sym / f"{sym}_{date}.csv.gz"):
+        if p.exists():
+            return p
+    return None
+
+
 def build(sym: str, date: str, tf: int, row: float) -> dict:
-    path = TICKS_DIR / sym / f"{sym}_{date}.csv"
-    if not path.exists():
+    path = day_file(sym, date)
+    if path is None:
         return {"error": f"No data file for {sym} on {date}"}
     trades = classify(load_ticks(path))
     span = tf * 60
@@ -210,28 +219,33 @@ def build(sym: str, date: str, tf: int, row: float) -> dict:
 def symbols() -> list[str]:
     if not TICKS_DIR.exists():
         return []
-    return sorted(p.name for p in TICKS_DIR.iterdir() if p.is_dir() and SAFE.match(p.name))
+    names = [p.name for p in TICKS_DIR.iterdir()
+             if p.is_dir() and SAFE.match(p.name) and any(p.glob(f"{p.name}_*.csv*"))]
+    index = ["NIFTY-FUT", "BANKNIFTY-FUT", "FINNIFTY-FUT", "MIDCPNIFTY-FUT", "NIFTYNXT50-FUT"]
+    # index futures first, then stocks, then stock futures (each alphabetical)
+    return sorted(names, key=lambda n: (0, index.index(n)) if n in index
+                  else (1 if not n.endswith("-FUT") else 2, n))
 
 
 def dates(sym: str) -> list[str]:
     d = TICKS_DIR / sym
     found = []
-    for p in d.glob(f"{sym}_*.csv"):
-        m = re.search(r"(\d{4}-\d{2}-\d{2})\.csv$", p.name)
+    for p in d.glob(f"{sym}_*.csv*"):
+        m = re.search(r"(\d{4}-\d{2}-\d{2})\.csv(\.gz)?$", p.name)
         if m:
             found.append(m.group(1))
-    return sorted(found, reverse=True)
+    return sorted(set(found), reverse=True)
 
 
 def default_row(sym: str, date: str) -> float:
     """Pick a footprint row size so a typical day has a readable number of levels."""
     try:
-        rows = load_ticks(TICKS_DIR / sym / f"{sym}_{date}.csv")
+        rows = load_ticks(day_file(sym, date))
         price = next((r[1] for r in reversed(rows) if r[1] > 0), 1000.0)
-    except OSError:
+    except (OSError, TypeError):
         price = 1000.0
     for step in (0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 2.5, 5, 10, 20, 50):
-        if price * 0.0004 <= step:  # ~0.04% of price per row
+        if price * 0.0003 <= step:  # ~0.03% of price per row
             return step
     return 50.0
 

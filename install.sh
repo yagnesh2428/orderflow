@@ -102,7 +102,12 @@ ExecStartPre=+/usr/local/bin/orderflow-copy-token
 ExecStart=$APP/.venv/bin/python recorder.py
 Restart=on-failure
 RestartSec=120
-RestartPreventExitStatus=2
+RestartPreventExitStatus=2 3
+# Always give way to nifty-desk / equity-desk:
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=60%
+MemoryMax=700M
 EOF
 cat > /etc/systemd/system/orderflow-recorder.timer <<'EOF'
 [Unit]
@@ -124,6 +129,10 @@ EnvironmentFile=$ENVF
 ExecStart=/usr/bin/python3 orderflow_viewer.py
 Restart=always
 RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=40%
+MemoryMax=500M
 [Install]
 WantedBy=multi-user.target
 EOF

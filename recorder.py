@@ -3,11 +3,16 @@
 Order-flow recorder (separate project - does not touch nifty-desk or equity-desk).
 
 * Opens ONE Dhan live-feed connection (Dhan allows 5 per account; the desks use 2).
-* Subscribes to FULL packets (price, volume, 5-level depth) for the symbols in config.
-* Appends every update to  <DATA>/ticks/<SYM>/<SYM>_<YYYY-MM-DD>.csv
-* Runs from start until OF_STOP (default 15:35 IST) and then exits.
-* Reads a COPY of the Dhan token (made by the root copy timer); never logs in itself,
-  never writes to the desks' files.
+* Records FULL packets (price, volume, best bid/ask) for:
+    - the NSE stocks in OF_SYMBOLS            -> saved as e.g. RELIANCE
+    - the current-month NSE futures in OF_FUTURES ("ALL" = every stock + index future)
+                                              -> saved as e.g. RELIANCE-FUT, NIFTY-FUT
+  The futures contract is picked fresh every morning (nearest expiry that has not passed),
+  so it rolls to the next month by itself after expiry day.
+* Writes  <DATA>/ticks/<NAME>/<NAME>_<YYYY-MM-DD>.csv ; older days are gzip-compressed,
+  and days older than OF_KEEP_DAYS are deleted, so the disk never fills up.
+* Runs until OF_STOP (default 15:35 IST) and then exits.
+* Reads a COPY of the Dhan token (made by the root copy timer); never logs in itself.
 * Reconnects at most once every 60 seconds so the server can never hit Dhan's
   "10 connection attempts per minute" IP block, which would also affect the desks.
 """
@@ -15,30 +20,40 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import gzip
 import io
 import json
 import logging
 import os
+import re
+import shutil
+import signal
 import struct
 import sys
 import time
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 IST = timezone(timedelta(hours=5, minutes=30))
 HOME = Path(os.environ.get("OF_HOME", "/home/flow"))
 DATA = Path(os.environ.get("OF_DATA", str(HOME / "data")))
+TICKS = DATA / "ticks"
 TOKEN_FILE = Path(os.environ.get("OF_TOKEN_FILE", str(HOME / "secrets" / "dhan_token.json")))
 CLIENT_ID = os.environ.get("DHAN_CLIENT_ID", "").strip()
 SYMBOLS = [s.strip().upper() for s in os.environ.get("OF_SYMBOLS", "RELIANCE,TCS").split(",") if s.strip()]
+FUTURES = os.environ.get("OF_FUTURES", "ALL").strip().upper()
+KEEP_DAYS = int(os.environ.get("OF_KEEP_DAYS", "60"))
+MIN_FREE_GB = float(os.environ.get("OF_MIN_FREE_GB", "8"))  # stop writing below this, to protect the desks
 STOP = os.environ.get("OF_STOP", "15:35")
-MIN_RECONNECT_GAP = int(os.environ.get("OF_TEST_GAP","60"))  # seconds between connection attempts - never lower this
+MIN_RECONNECT_GAP = max(30, int(os.environ.get("OF_TEST_GAP", "60")))  # never below 30s
 FEED_URL = "wss://api-feed.dhan.co?version=2&token={t}&clientId={c}&authType=2"
 SCRIP_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
-FALLBACK_IDS = {"RELIANCE": "2885", "TCS": "11536"}
+FALLBACK_EQ = {"RELIANCE": "2885", "TCS": "11536"}
+SEG_CODE = {"NSE_EQ": 1, "NSE_FNO": 2}
 FULL_FMT = "<BHBIfHIfIIIIIIffff"   # 62 bytes, then 5 x 20-byte depth levels
 DEPTH_FMT = "<IIHHff"              # bid qty, ask qty, bid orders, ask orders, bid price, ask price
+FUT_RE = re.compile(r"^(?P<u>.+)-[A-Za-z]{3}\d{4}-FUT$")
 DISCONNECT_REASONS = {805: "connection limit reached", 806: "Data API subscription not active",
                       807: "token expired", 808: "invalid client ID", 809: "authentication failed"}
 
@@ -54,39 +69,108 @@ def stop_time() -> datetime:
     return now_ist().replace(hour=int(h), minute=int(m), second=0, microsecond=0)
 
 
-# ------------------------------------------------------------------ security ids
-def resolve_ids(symbols: list[str]) -> dict[str, str]:
-    """Look up NSE equity security IDs in Dhan's scrip master (cached per day)."""
-    cache = DATA / "reference" / f"nse_eq_ids_{now_ist():%Y-%m-%d}.json"
-    if cache.exists():
-        ids = json.loads(cache.read_text())
-    else:
-        ids = {}
+# ------------------------------------------------------------------ instruments
+def _expiry(text: str) -> str | None:
+    text = (text or "").strip()
+    for fmt, n in (("%Y-%m-%d", 10), ("%d-%m-%Y", 10), ("%d/%m/%Y", 10), ("%d-%b-%Y", 11)):
         try:
-            with urllib.request.urlopen(SCRIP_URL, timeout=60) as r:
-                text = r.read().decode("utf-8", "replace")
-            rd = csv.DictReader(io.StringIO(text))
-            for row in rd:
-                if (row.get("SEM_EXM_EXCH_ID") == "NSE" and row.get("SEM_SEGMENT") == "E"
-                        and row.get("SEM_SERIES", "EQ") == "EQ"):
-                    ids[row.get("SEM_TRADING_SYMBOL", "").upper()] = row.get("SEM_SMST_SECURITY_ID", "")
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            cache.write_text(json.dumps({s: ids[s] for s in symbols if s in ids}))
-        except Exception as e:
-            log.warning("Could not download Dhan scrip master (%s); using built-in IDs", e)
-    out = {}
-    for s in symbols:
-        sid = ids.get(s) or FALLBACK_IDS.get(s)
+            return datetime.strptime(text[:n], fmt).date().isoformat()
+        except ValueError:
+            pass
+    return None
+
+
+def pick_instruments(rows, today: str) -> list[list]:
+    """From scrip-master rows choose [[name, segment, security_id, expiry], ...]."""
+    eq_ids: dict[str, str] = {}
+    best: dict[str, tuple[str, str]] = {}  # underlying -> (expiry, security id)
+    want_fut = None if FUTURES == "ALL" else {s.strip() for s in FUTURES.split(",") if s.strip()}
+    for row in rows:
+        if row.get("SEM_EXM_EXCH_ID") != "NSE":
+            continue
+        seg, sid = row.get("SEM_SEGMENT"), (row.get("SEM_SMST_SECURITY_ID") or "").strip()
+        if not sid:
+            continue
+        if seg == "E" and row.get("SEM_SERIES", "EQ") == "EQ":
+            eq_ids[(row.get("SEM_TRADING_SYMBOL") or "").upper()] = sid
+        elif seg == "D" and row.get("SEM_INSTRUMENT_NAME") in ("FUTSTK", "FUTIDX") and FUTURES not in ("", "NONE"):
+            ts = (row.get("SEM_TRADING_SYMBOL") or "").upper()
+            m = FUT_RE.match(ts)
+            und = (row.get("UNDERLYING_SYMBOL") or (m.group("u") if m else "")).upper()
+            exp = _expiry(row.get("SEM_EXPIRY_DATE", ""))
+            if not und or not exp or exp < today:
+                continue
+            if want_fut is not None and und not in want_fut:
+                continue
+            if und not in best or exp < best[und][0]:
+                best[und] = (exp, sid)
+    out = []
+    for s in SYMBOLS:
+        sid = eq_ids.get(s) or FALLBACK_EQ.get(s)
         if sid:
-            out[s] = str(sid)
+            out.append([s, "NSE_EQ", sid, ""])
         else:
-            log.error("No security ID found for %s - skipping it", s)
+            log.error("No NSE stock found called %s - skipping it", s)
+    for und, (exp, sid) in sorted(best.items()):
+        out.append([f"{und}-FUT", "NSE_FNO", sid, exp])
     return out
+
+
+def resolve_instruments() -> list[list]:
+    today = now_ist().date().isoformat()
+    ref = DATA / "reference"
+    ref.mkdir(parents=True, exist_ok=True)
+    cache = ref / f"instruments_{today}.json"
+    if cache.exists():
+        return json.loads(cache.read_text())
+    try:
+        with urllib.request.urlopen(SCRIP_URL, timeout=120) as r:
+            text = r.read().decode("utf-8", "replace")
+        out = pick_instruments(csv.DictReader(io.StringIO(text)), today)
+        cache.write_text(json.dumps(out))
+        for old in ref.glob("instruments_*.json"):
+            if old.name < f"instruments_{(now_ist().date() - timedelta(days=14)).isoformat()}":
+                old.unlink()
+        return out
+    except Exception as e:
+        log.warning("Could not download Dhan instrument list (%s)", e)
+    # fall back to the most recent saved list, dropping contracts that have expired
+    for old in sorted(ref.glob("instruments_*.json"), reverse=True):
+        lst = [i for i in json.loads(old.read_text()) if not i[3] or i[3] >= today]
+        log.warning("Using saved instrument list %s", old.name)
+        return lst
+    return [[s, "NSE_EQ", FALLBACK_EQ[s], ""] for s in SYMBOLS if s in FALLBACK_EQ]
+
+
+# ------------------------------------------------------------------ housekeeping
+def housekeeping():
+    """gzip earlier days' CSVs and delete anything older than KEEP_DAYS."""
+    today = now_ist().date()
+    cutoff = (today - timedelta(days=KEEP_DAYS)).isoformat()
+    if not TICKS.exists():
+        return
+    zipped = removed = 0
+    for p in TICKS.glob("*/*_*.csv*"):
+        m = re.search(r"_(\d{4}-\d{2}-\d{2})\.csv(\.gz)?$", p.name)
+        if not m:
+            continue
+        day = m.group(1)
+        if day < cutoff:
+            p.unlink()
+            removed += 1
+        elif day < today.isoformat() and not m.group(2):
+            gz = p.with_name(p.name + ".gz")
+            with p.open("rb") as src, gzip.open(gz, "wb", compresslevel=6) as dst:
+                shutil.copyfileobj(src, dst)
+            p.unlink()
+            zipped += 1
+    if zipped or removed:
+        log.info("Housekeeping: compressed %d old files, deleted %d expired files", zipped, removed)
 
 
 # ------------------------------------------------------------------ parsing
 def parse(buf: bytes) -> list[tuple]:
-    """Return [(code, security_id, fields...)] for FULL (8) and DISCONNECT (50) packets."""
+    """Return [(8, seg, sid, ltp, ltq, ltt, vol, tsq, tbq, bid, ask, bq, aq)] and [(50, seg, sid, code)]."""
     out = []
     i = 0
     while i + 8 <= len(buf):
@@ -95,11 +179,11 @@ def parse(buf: bytes) -> list[tuple]:
             f = struct.unpack_from(FULL_FMT, buf, i)
             bq, aq, _, _, bid, ask = struct.unpack_from(DEPTH_FMT, buf, i + 62)  # best level
             # f: 0 code,1 len,2 seg,3 sid,4 ltp,5 ltq,6 ltt,7 atp,8 vol,9 tsq,10 tbq
-            out.append((8, str(f[3]), f[4], f[5], f[6], f[8], f[9], f[10], bid, ask, bq, aq))
+            out.append((8, f[2], str(f[3]), f[4], f[5], f[6], f[8], f[9], f[10], bid, ask, bq, aq))
             step = 162
         elif code == 50 and i + 10 <= len(buf):
             f = struct.unpack_from("<BHBIH", buf, i)
-            out.append((50, str(f[3]), f[4]))
+            out.append((50, f[2], str(f[3]), f[4]))
             step = 10
         else:
             ln = struct.unpack_from("<H", buf, i + 1)[0]
@@ -114,43 +198,55 @@ HEADER = ["timestamp", "price", "cum_volume", "ltq", "bid", "ask", "bid_qty", "a
 
 
 class Writer:
-    def __init__(self, names: dict[str, str]):
-        self.names = names  # security id -> symbol
+    def __init__(self, names: dict[tuple[int, str], str]):
+        self.names = names  # (segment code, security id) -> name
         self.files: dict[str, tuple] = {}
         self.last: dict[str, tuple] = {}
 
-    def _file(self, sym: str):
+    def _file(self, name: str):
         day = f"{now_ist():%Y-%m-%d}"
-        cur = self.files.get(sym)
+        cur = self.files.get(name)
         if cur and cur[0] == day:
             return cur[1]
         if cur:
             cur[2].close()
-        p = DATA / "ticks" / sym / f"{sym}_{day}.csv"
+        p = TICKS / name / f"{name}_{day}.csv"
         p.parent.mkdir(parents=True, exist_ok=True)
         new = not p.exists() or p.stat().st_size == 0
-        fh = p.open("a", newline="", buffering=1)
+        fh = p.open("a", newline="", buffering=65536)
         w = csv.writer(fh)
         if new:
             w.writerow(HEADER)
-        self.files[sym] = (day, w, fh)
+        self.files[name] = (day, w, fh)
         return w
 
     def write(self, pkt):
-        _, sid, ltp, ltq, ltt, vol, tsq, tbq, bid, ask, bq, aq = pkt
-        sym = self.names.get(sid)
-        if not sym or ltp <= 0:
+        _, seg, sid, ltp, ltq, ltt, vol, tsq, tbq, bid, ask, bq, aq = pkt
+        name = self.names.get((seg, sid))
+        if not name or ltp <= 0:
             return
-        key = (ltp, vol, bid, ask, bq, aq)
-        if self.last.get(sym) == key:  # nothing changed
+        key = (ltp, vol, bid, ask)  # only store when price, volume or best bid/ask change
+        if self.last.get(name) == key:
             return
-        self.last[sym] = key
+        self.last[name] = key
         ts = now_ist().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        self._file(sym).writerow([ts, f"{ltp:.2f}", vol, ltq, f"{bid:.2f}", f"{ask:.2f}", bq, aq, tbq, tsq, ltt])
+        self._file(name).writerow([ts, f"{ltp:.2f}", vol, ltq, f"{bid:.2f}", f"{ask:.2f}", bq, aq, tbq, tsq, ltt])
+
+    def flush(self):
+        for _, _, fh in self.files.values():
+            fh.flush()
 
     def close(self):
         for _, _, fh in self.files.values():
             fh.close()
+
+
+def disk_ok() -> bool:
+    free_gb = shutil.disk_usage(DATA).free / 1e9
+    if free_gb < MIN_FREE_GB:
+        log.error("Only %.1f GB free on the server - pausing recording to protect the desks", free_gb)
+        return False
+    return True
 
 
 # ------------------------------------------------------------------ main loop
@@ -162,17 +258,34 @@ def read_token() -> str | None:
         return None
 
 
+def subscribe_messages(instruments: list[list]) -> list[dict]:
+    msgs = []
+    for k in range(0, len(instruments), 100):  # Dhan: max 100 instruments per message
+        batch = instruments[k:k + 100]
+        msgs.append({"RequestCode": 21, "InstrumentCount": len(batch),
+                     "InstrumentList": [{"ExchangeSegment": seg, "SecurityId": sid} for _, seg, sid, _ in batch]})
+    return msgs
+
+
 async def record():
     import websockets  # installed in this project's own .venv
 
-    ids = resolve_ids(SYMBOLS)
-    if not ids:
-        log.error("No symbols to record")
+    housekeeping()
+    if not disk_ok():
+        return 3
+    instruments = resolve_instruments()
+    if not instruments:
+        log.error("Nothing to record")
         return 1
-    log.info("Recording %s until %s IST", ", ".join(f"{s}({i})" for s, i in ids.items()), STOP)
-    writer = Writer({v: k for k, v in ids.items()})
-    sub = {"RequestCode": 21, "InstrumentCount": len(ids),
-           "InstrumentList": [{"ExchangeSegment": "NSE_EQ", "SecurityId": i} for i in ids.values()]}
+    n_fut = sum(1 for i in instruments if i[1] == "NSE_FNO")
+    log.info("Recording %d stocks and %d futures until %s IST", len(instruments) - n_fut, n_fut, STOP)
+    for name, seg, sid, exp in instruments[:8]:
+        log.info("  e.g. %s %s %s %s", name, seg, sid, exp)
+    writer = Writer({(SEG_CODE[seg], sid): name for name, seg, sid, _ in instruments})
+    loop, me = asyncio.get_running_loop(), asyncio.current_task()
+    for sig in (signal.SIGTERM, signal.SIGINT):  # systemd stop -> save everything, then exit
+        loop.add_signal_handler(sig, me.cancel)
+    subs = subscribe_messages(instruments)
     last_attempt = 0.0
     gap = MIN_RECONNECT_GAP
     try:
@@ -188,9 +301,19 @@ async def record():
             try:
                 async with websockets.connect(FEED_URL.format(t=token, c=CLIENT_ID), max_size=None,
                                               open_timeout=20, ping_interval=None) as ws:
-                    await ws.send(json.dumps(sub))
+                    for msg in subs:
+                        await ws.send(json.dumps(msg))
                     log.info("Connected to Dhan feed")
+                    last_flush = last_disk = time.monotonic()
                     while now_ist() < stop_time():
+                        t = time.monotonic()
+                        if t - last_flush >= 2:  # write to disk every 2s (fewer, larger writes)
+                            writer.flush()
+                            last_flush = t
+                        if t - last_disk >= 60:
+                            last_disk = t
+                            if not disk_ok():
+                                return 3
                         try:
                             msg = await asyncio.wait_for(ws.recv(), timeout=90)
                         except asyncio.TimeoutError:
@@ -202,12 +325,12 @@ async def record():
                             if pkt[0] == 8:
                                 writer.write(pkt)
                             elif pkt[0] == 50:
-                                reason = DISCONNECT_REASONS.get(pkt[2], f"code {pkt[2]}")
+                                reason = DISCONNECT_REASONS.get(pkt[3], f"code {pkt[3]}")
                                 log.error("Dhan disconnected us: %s", reason)
-                                if pkt[2] in (805, 806, 808):
+                                if pkt[3] in (805, 806, 808):
                                     log.error("Stopping for today so the desks are not affected")
                                     return 2
-                                if pkt[2] in (807, 809):  # wait for the desks' next token refresh
+                                if pkt[3] in (807, 809):  # wait for the desks' next token refresh
                                     gap = 300
                                 raise ConnectionError(reason)
                     try:
@@ -216,6 +339,9 @@ async def record():
                         pass
             except Exception as e:
                 log.warning("Feed connection problem: %s (retry in %ss)", e, gap)
+            writer.flush()
+    except asyncio.CancelledError:
+        log.info("Stop requested - data saved")
     finally:
         writer.close()
     log.info("Session over - recorder stopped")
